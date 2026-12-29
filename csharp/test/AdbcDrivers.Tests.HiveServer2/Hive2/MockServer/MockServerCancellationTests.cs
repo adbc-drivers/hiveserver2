@@ -25,11 +25,11 @@ using AdbcDrivers.Tests.HiveServer2.MockServer;
 using Apache.Arrow;
 using Apache.Arrow.Adbc;
 using Apache.Hive.Service.Rpc.Thrift;
-using Reference = Apache.Hive.Service.Rpc.Thrift.Reference;
 using Thrift.Protocol;
 using Thrift.Protocol.Entities;
 using Thrift.Transport;
 using Xunit;
+using Reference = Apache.Hive.Service.Rpc.Thrift.Reference;
 
 namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
 {
