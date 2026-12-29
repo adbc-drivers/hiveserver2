@@ -77,6 +77,13 @@ namespace AdbcDrivers.HiveServer2.TestServer
         public Func<TGetCrossReferenceReq, MockResult> OnGetCrossReference { get; set; }
             = _ => MockResult.Empty(MockSchema.GetCrossReferenceSchema);
 
+        /// <summary>
+        /// Overrides the state reported by <c>GetOperationStatus</c>, e.g. to keep an
+        /// operation in <c>RUNNING_STATE</c>. Return null for the default, which reports
+        /// the outcome of the operation's <see cref="MockResult"/>.
+        /// </summary>
+        public Func<TGetOperationStatusReq, TOperationState?> OnGetOperationStatus { get; set; } = _ => null;
+
         /// <summary>Handles of every operation the driver has asked to cancel, in order.</summary>
         public ConcurrentQueue<Guid> CancelledOperations { get; } = new();
 
@@ -182,6 +189,11 @@ namespace AdbcDrivers.HiveServer2.TestServer
 
         public Task<TGetOperationStatusResp> GetOperationStatus(TGetOperationStatusReq req, CancellationToken cancellationToken = default)
         {
+            if (OnGetOperationStatus(req) is TOperationState state)
+            {
+                return Task.FromResult(new TGetOperationStatusResp(Ok()) { OperationState = state });
+            }
+
             var op = LookupOperation(req.OperationHandle);
             var resultStatus = op?.Result.OperationStatus ?? Ok();
             bool isError = resultStatus.StatusCode != TStatusCode.SUCCESS_STATUS

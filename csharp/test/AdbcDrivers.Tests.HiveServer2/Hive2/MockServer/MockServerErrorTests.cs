@@ -78,6 +78,10 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             var ex = await Assert.ThrowsAnyAsync<HiveServer2Exception>(async () =>
                 await statement.ExecuteQueryAsync());
             Assert.Contains("syntax error near 'BANANA'", ex.Message);
+            // Same status as a failure reported by the ExecuteStatement response itself.
+            Assert.Equal(AdbcStatusCode.InternalError, ex.Status);
+            Assert.Equal("42000", ex.SqlState);
+            Assert.Equal(1064, ex.NativeError);
         }
 
         [Fact]

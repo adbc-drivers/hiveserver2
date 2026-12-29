@@ -57,9 +57,8 @@ requests. Cancellation while waiting to start an RPC does not invalidate the con
 HTTP connections remain reusable after cancellation.
 
 The request that starts a statement is an exception, on all transports, when it asks
-for asynchronous execution or direct results. The Hive, Impala and Spark drivers
-currently do neither, but drivers derived from them may. If such a request is cancelled
-or times out while in flight, the driver waits up to 10 seconds for the server's
+for asynchronous execution (as the Hive, Impala and Spark drivers do) or direct
+results. If such a request is cancelled or times out while in flight, the driver waits up to 10 seconds for the server's
 response, because only the response identifies the operation to cancel on the server.
 If it arrives in time, the driver spends up to another 10 seconds cancelling and closing
 the operation, and the connection stays usable if the server answers. If the server

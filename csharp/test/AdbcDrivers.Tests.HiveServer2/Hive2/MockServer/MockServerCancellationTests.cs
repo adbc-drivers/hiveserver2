@@ -114,7 +114,7 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             parameters[AdbcOptions.Uri] = server.Uri.AbsoluteUri;
             using var connection = new CancellationTestConnection(parameters);
             await connection.OpenAsync();
-            using var statement = connection.CreateStatement();
+            using var statement = CreateStatement(connection, runAsync: false);
             statement.SqlQuery = "SELECT cancelled";
 
             bool cancelled = false;
@@ -164,7 +164,7 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
                 },
             };
             using var scenario = HiveMockServer.Create(stub);
-            using var statement = scenario.NewStatement();
+            using var statement = CreateStatement(scenario.Connection, runAsync: false);
             statement.SqlQuery = "SELECT 42";
             Task<QueryResult> execution = statement.ExecuteQueryAsync().AsTask();
             try
@@ -185,7 +185,7 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
         // a statement cancelled while ExecuteStatement is in flight must be cancelled on
         // the server, which requires waiting for the response that carries its handle.
         // The driver only waits when the request uses runAsync or direct results; the
-        // other tests here cover requests that use neither, which are interrupted at once.
+        // tests that pass runAsync: false cover requests that are interrupted at once.
 
         [Theory]
         [InlineData(false, false)]
@@ -233,6 +233,32 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             await Assert.ThrowsAsync<TimeoutException>(() => execution);
             Assert.Single(gate.Stub.ExecutedOperations);
             Assert.Equal(gate.Stub.ExecutedOperations, gate.Stub.CancelledOperations);
+        }
+
+        [Fact]
+        public async Task CancelWhileStatementIsRunning_CancelsOnServer()
+        {
+            var running = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int polls = 0;
+            var stub = new HiveServer2StubHandler();
+            stub.OnGetOperationStatus = _ =>
+            {
+                if (Interlocked.Increment(ref polls) == 3) running.TrySetResult(true);
+                return Reference.TOperationState.RUNNING_STATE;
+            };
+            using var scenario = CreateScenario(standard: false, stub);
+            using var statement = scenario.NewStatement();
+            statement.SqlQuery = "SELECT 42";
+            Task execution = statement.ExecuteQueryAsync().AsTask();
+            Assert.Same(running.Task, await Task.WhenAny(running.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+            statement.Cancel();
+
+            await Assert.ThrowsAsync<TimeoutException>(() => execution);
+            Assert.Single(stub.ExecutedOperations);
+            Assert.Equal(stub.ExecutedOperations, stub.CancelledOperations);
+
+            stub.OnGetOperationStatus = _ => null;
+            await AssertQuerySucceeds(scenario.Connection);
         }
 
         public enum ExecuteOutcome
@@ -484,7 +510,7 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             using var server = new HiveServer2StandardTestServer(new HiveServer2StubHandler());
             using var connection = new StandardCancellationTestConnection(StandardParameters(server));
             await connection.OpenAsync();
-            using var statement = connection.CreateStatement();
+            using var statement = CreateStatement(connection, runAsync: false);
             statement.SqlQuery = "SELECT 42";
             bool cancelled = false;
             connection.Protocol.OnWrite = (message, fieldWritten) =>
@@ -509,7 +535,7 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             using var server = new HiveServer2StandardTestServer(new HiveServer2StubHandler());
             using var connection = new StandardCancellationTestConnection(StandardParameters(server));
             await connection.OpenAsync();
-            using var statement = connection.CreateStatement();
+            using var statement = CreateStatement(connection, runAsync: false);
             statement.SqlQuery = "SELECT 42";
             bool cancelled = false;
             connection.Protocol.OnRead = message =>
@@ -601,7 +627,7 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             using var server = new HiveServer2StandardTestServer(stub);
             using var connection = new StandardCancellationTestConnection(StandardParameters(server));
             await connection.OpenAsync();
-            using var statement = connection.CreateStatement();
+            using var statement = CreateStatement(connection, runAsync: false);
             statement.SqlQuery = "SELECT 42";
             Task<QueryResult> execution = statement.ExecuteQueryAsync().AsTask();
             try

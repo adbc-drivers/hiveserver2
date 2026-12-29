@@ -74,6 +74,9 @@ namespace AdbcDrivers.HiveServer2.Hive2
         protected virtual void SetStatementProperties(TExecuteStatementReq statement)
         {
             statement.QueryTimeout = QueryTimeoutSeconds;
+            // Return the operation handle as soon as the statement is running rather than when it
+            // completes; without the handle, the statement can't be cancelled on the server.
+            statement.RunAsync = true;
         }
 
         /// <summary>
