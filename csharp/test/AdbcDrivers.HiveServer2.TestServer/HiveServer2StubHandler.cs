@@ -80,6 +80,12 @@ namespace AdbcDrivers.HiveServer2.TestServer
         /// <summary>Handles of every operation the driver has asked to cancel, in order.</summary>
         public ConcurrentQueue<Guid> CancelledOperations { get; } = new();
 
+        /// <summary>Handles of every operation the driver has asked to close, in order.</summary>
+        public ConcurrentQueue<Guid> ClosedOperations { get; } = new();
+
+        /// <summary>Runs while handling <c>CancelOperation</c>, e.g. to delay the response.</summary>
+        public Func<Task> OnCancelOperation { get; set; } = () => Task.CompletedTask;
+
         /// <summary>Handles of every operation started by <c>ExecuteStatement</c>, in order.</summary>
         public ConcurrentQueue<Guid> ExecutedOperations { get; } = new();
 
@@ -230,14 +236,16 @@ namespace AdbcDrivers.HiveServer2.TestServer
 
         public Task<TCloseOperationResp> CloseOperation(TCloseOperationReq req, CancellationToken cancellationToken = default)
         {
+            ClosedOperations.Enqueue(GuidOf(req.OperationHandle));
             _operations.TryRemove(GuidOf(req.OperationHandle), out _);
             return Task.FromResult(new TCloseOperationResp(Ok()));
         }
 
-        public Task<TCancelOperationResp> CancelOperation(TCancelOperationReq req, CancellationToken cancellationToken = default)
+        public async Task<TCancelOperationResp> CancelOperation(TCancelOperationReq req, CancellationToken cancellationToken = default)
         {
             CancelledOperations.Enqueue(GuidOf(req.OperationHandle));
-            return Task.FromResult(new TCancelOperationResp(Ok()));
+            await OnCancelOperation().ConfigureAwait(false);
+            return new TCancelOperationResp(Ok());
         }
 
         // Methods left unimplemented surface as TApplicationException on the wire

@@ -360,13 +360,6 @@ namespace AdbcDrivers.HiveServer2.Hive2
                 TExecuteStatementReq executeRequest = new TExecuteStatementReq(Connection.SessionHandle, SqlQuery!);
                 SetStatementProperties(executeRequest);
                 IResponse response = await Connection.Client.ExecuteStatement(executeRequest, cancellationToken);
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    // The client may have deferred the cancellation to get the operation handle. Act on it
-                    // before looking at the outcome, so that it isn't masked by a server error.
-                    await CancelOperationAsync(activity, response.OperationHandle);
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
                 HiveServer2Connection.HandleThriftResponse(response.Status!, activity);
                 activity?.AddTag(SemanticConventions.Db.Response.OperationId, response.OperationHandle!.OperationId.Guid, "N");
 
