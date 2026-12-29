@@ -42,6 +42,15 @@ namespace AdbcDrivers.HiveServer2.Hive2
         private bool _disposed = false;
 
         /// <summary>
+        /// How long an <c>ExecuteStatement</c> request that has already started, and that the server
+        /// is expected to answer before the statement completes, may keep
+        /// running after its token is cancelled. Abandoning the request immediately would
+        /// lose the operation handle, leaving no way to stop the statement on the server.
+        /// The limit keeps an unresponsive server from blocking the caller indefinitely.
+        /// </summary>
+        internal TimeSpan ExecuteStatementCancellationGracePeriod { get; set; } = TimeSpan.FromSeconds(10);
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="ThreadSafeClient"/> class.
         /// </summary>
         /// <param name="client">The TCLIService client to wrap.</param>
@@ -60,10 +69,17 @@ namespace AdbcDrivers.HiveServer2.Hive2
         /// <typeparam name="TResult">The type of the result.</typeparam>
         /// <param name="operation">The operation to execute.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
+        /// <param name="cancellationGracePeriod">
+        /// If set, a cancellation that arrives after the operation has started only interrupts it
+        /// once this much more time has passed, so the result may be returned even though
+        /// <paramref name="cancellationToken"/> is cancelled. Cancellation before the operation
+        /// starts always takes effect immediately.
+        /// </param>
         /// <returns>A task representing the asynchronous operation with the result.</returns>
         private async Task<TResult> ExecuteOperationAsync<TResult>(
             Func<TCLIService.IAsync, CancellationToken, Task<TResult>> operation,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            TimeSpan? cancellationGracePeriod = null)
         {
             ThrowIfDisposed();
             await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -77,19 +93,25 @@ namespace AdbcDrivers.HiveServer2.Hive2
                         AdbcStatusCode.InvalidState);
                 }
 
+                using CancellationTokenSource? deferred = cancellationGracePeriod.HasValue ? new CancellationTokenSource() : null;
+                using CancellationTokenRegistration deferral = deferred != null
+                    ? cancellationToken.Register(() => deferred.CancelAfter(cancellationGracePeriod!.Value))
+                    : default;
+                CancellationToken operationToken = deferred?.Token ?? cancellationToken;
+
                 // Closing the socket also interrupts reads on frameworks where
                 // NetworkStream does not observe cancellation once a read starts.
                 using CancellationTokenRegistration registration = _transport != null
-                    ? cancellationToken.Register(Invalidate)
+                    ? operationToken.Register(Invalidate)
                     : default;
                 try
                 {
-                    TResult result = await operation(_client, cancellationToken).ConfigureAwait(false);
-                    if (_transport != null) cancellationToken.ThrowIfCancellationRequested();
+                    TResult result = await operation(_client, operationToken).ConfigureAwait(false);
+                    if (_transport != null) operationToken.ThrowIfCancellationRequested();
                     return result;
                 }
                 catch (Exception ex) when (_transport != null &&
-                    (cancellationToken.IsCancellationRequested ||
+                    (operationToken.IsCancellationRequested ||
                      ApacheUtility.ContainsException(ex, out OperationCanceledException? _)))
                 {
                     Invalidate();
@@ -132,10 +154,24 @@ namespace AdbcDrivers.HiveServer2.Hive2
             return ExecuteOperationAsync((client, token) => client.GetInfo(req, token), cancellationToken);
         }
 
-        /// <inheritdoc/>
+        /// <summary>
+        /// Executes a statement. If <paramref name="cancellationToken"/> is cancelled once the request has
+        /// started, the response is still returned if it arrives within
+        /// <see cref="ExecuteStatementCancellationGracePeriod"/>. The caller must then check the token
+        /// and cancel the returned operation.
+        /// </summary>
+        /// <remarks>
+        /// This only applies to requests that use <c>runAsync</c> or direct results. For any other request
+        /// the server may not respond until the statement completes, so waiting is unlikely to help and
+        /// cancellation interrupts the request immediately.
+        /// </remarks>
         public Task<TExecuteStatementResp> ExecuteStatement(TExecuteStatementReq req, CancellationToken cancellationToken = default)
         {
-            return ExecuteOperationAsync((client, token) => client.ExecuteStatement(req, token), cancellationToken);
+            bool respondsBeforeCompletion = req.RunAsync || req.GetDirectResults != null;
+            return ExecuteOperationAsync(
+                (client, token) => client.ExecuteStatement(req, token),
+                cancellationToken,
+                respondsBeforeCompletion ? ExecuteStatementCancellationGracePeriod : null);
         }
 
         /// <inheritdoc/>

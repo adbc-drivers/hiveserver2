@@ -180,6 +180,157 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             }
         }
 
+        // Regression tests for https://github.com/adbc-drivers/hiveserver2/issues/126:
+        // a statement cancelled while ExecuteStatement is in flight must be cancelled on
+        // the server, which requires waiting for the response that carries its handle.
+        // The driver only waits when the request uses runAsync or direct results; the
+        // other tests here cover requests that use neither, which are interrupted at once.
+
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task CancelWhileAwaitingExecuteResponse_CancelsOnServerAndPreservesConnection(bool standard, bool update)
+        {
+            using var gate = new ExecuteGate();
+            using var scenario = CreateScenario(standard, gate.Stub);
+            using var statement = CreateStatement(scenario.Connection);
+            statement.SqlQuery = "SELECT 42";
+            Task execution = update
+                ? statement.ExecuteUpdateAsync()
+                : statement.ExecuteQueryAsync().AsTask();
+            await gate.WaitForRequestAsync();
+            statement.Cancel();
+            Assert.NotSame(execution, await Task.WhenAny(execution, Task.Delay(TimeSpan.FromMilliseconds(200))));
+            Assert.Empty(gate.Stub.CancelledOperations);
+
+            gate.Release();
+            await Assert.ThrowsAsync<TimeoutException>(() => execution);
+            Assert.Single(gate.Stub.ExecutedOperations);
+            Assert.Equal(gate.Stub.ExecutedOperations, gate.Stub.CancelledOperations);
+
+            await AssertQuerySucceeds(scenario.Connection);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task QueryTimeoutWhileAwaitingExecuteResponse_CancelsOnServer(bool standard)
+        {
+            using var gate = new ExecuteGate();
+            using var scenario = CreateScenario(standard, gate.Stub, queryTimeoutSeconds: "1");
+            using var statement = CreateStatement(scenario.Connection);
+            statement.SqlQuery = "SELECT 42";
+            Task execution = statement.ExecuteQueryAsync().AsTask();
+            await gate.WaitForRequestAsync();
+            await Task.Delay(TimeSpan.FromSeconds(1.5));
+            Assert.False(execution.IsCompleted);
+
+            gate.Release();
+            await Assert.ThrowsAsync<TimeoutException>(() => execution);
+            Assert.Single(gate.Stub.ExecutedOperations);
+            Assert.Equal(gate.Stub.ExecutedOperations, gate.Stub.CancelledOperations);
+        }
+
+        [Fact]
+        public async Task CancelWhileAwaitingDirectResults_CancelsOnServer()
+        {
+            using var gate = new ExecuteGate();
+            using var scenario = CreateScenario(standard: false, gate.Stub);
+            using var statement = new ConfiguredStatement(
+                (HiveServer2Connection)scenario.Connection,
+                request => request.GetDirectResults = new TSparkGetDirectResults(maxRows: 100));
+            statement.SqlQuery = "SELECT 42";
+            Task execution = statement.ExecuteQueryAsync().AsTask();
+            await gate.WaitForRequestAsync();
+            statement.Cancel();
+            gate.Release();
+            await Assert.ThrowsAsync<TimeoutException>(() => execution);
+            Assert.Single(gate.Stub.ExecutedOperations);
+            Assert.Equal(gate.Stub.ExecutedOperations, gate.Stub.CancelledOperations);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CancelWhileAwaitingExecuteResponse_GivesUpAfterGracePeriod(bool standard)
+        {
+            using var gate = new ExecuteGate();
+            using var scenario = CreateScenario(standard, gate.Stub);
+            ShortenGracePeriod((HiveServer2Connection)scenario.Connection);
+            using var statement = CreateStatement(scenario.Connection);
+            statement.SqlQuery = "SELECT 42";
+            Task execution = statement.ExecuteQueryAsync().AsTask();
+            await gate.WaitForRequestAsync();
+            statement.Cancel();
+            // The server never answers while the gate is closed.
+            Assert.Same(execution, await Task.WhenAny(execution, Task.Delay(TimeSpan.FromSeconds(5))));
+            await Assert.ThrowsAsync<TimeoutException>(() => execution);
+            Assert.Empty(gate.Stub.CancelledOperations);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CancelQueuedStatement_TakesEffectImmediatelyWithoutReachingServer(bool standard)
+        {
+            using var gate = new ExecuteGate();
+            using var scenario = CreateScenario(standard, gate.Stub);
+            using var first = CreateStatement(scenario.Connection);
+            using var queued = CreateStatement(scenario.Connection);
+            first.SqlQuery = "SELECT 1";
+            queued.SqlQuery = "SELECT 2";
+            Task<QueryResult> firstExecution = first.ExecuteQueryAsync().AsTask();
+            await gate.WaitForRequestAsync();
+
+            Task queuedExecution = queued.ExecuteQueryAsync().AsTask();
+            queued.Cancel();
+            Assert.Same(queuedExecution, await Task.WhenAny(queuedExecution, Task.Delay(TimeSpan.FromSeconds(5))));
+            await Assert.ThrowsAsync<TimeoutException>(() => queuedExecution);
+
+            gate.Release();
+            using var stream = (await firstExecution).Stream!;
+            Assert.Single(gate.Stub.ExecutedOperations);
+            Assert.Empty(gate.Stub.CancelledOperations);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CancelDuringStandardExecuteStatement_CancelsOnServerAndPreservesConnection(bool duringResponse)
+        {
+            var stub = new HiveServer2StubHandler();
+            using var server = new HiveServer2StandardTestServer(stub);
+            using var connection = new StandardCancellationTestConnection(StandardParameters(server));
+            await connection.OpenAsync();
+            using var statement = CreateStatement(connection);
+            statement.SqlQuery = "SELECT 42";
+            bool cancelled = false;
+            void CancelExecute(string? message)
+            {
+                if (!cancelled && message == "ExecuteStatement")
+                {
+                    cancelled = true;
+                    statement.Cancel();
+                }
+            }
+            if (duringResponse)
+            {
+                connection.Protocol.OnRead = CancelExecute;
+            }
+            else
+            {
+                connection.Protocol.OnWrite = (message, _) => CancelExecute(message);
+            }
+
+            await Assert.ThrowsAsync<TimeoutException>(() => statement.ExecuteQueryAsync().AsTask());
+            Assert.True(cancelled);
+            Assert.Single(stub.ExecutedOperations);
+            Assert.Equal(stub.ExecutedOperations, stub.CancelledOperations);
+            await AssertQuerySucceeds(connection);
+        }
+
         [Theory]
         [InlineData("ExecuteStatement", false)]
         [InlineData("ExecuteStatement", true)]
@@ -379,6 +530,83 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             TGetInfoResp info = await connection.Client.GetInfo(
                 new TGetInfoReq(connection.SessionHandle!, TGetInfoType.CLI_DBMS_NAME));
             Assert.Equal("Test Hive", info.InfoValue.StringValue);
+        }
+
+        private static MockServerScenario CreateScenario(
+            bool standard, HiveServer2StubHandler stub, string queryTimeoutSeconds = "30")
+        {
+            var parameters = MockServerScenario.CopyParameters(
+                standard ? HiveMockServer.DefaultStandardParameters : HiveMockServer.DefaultParameters);
+            parameters[ApacheParameters.QueryTimeoutSeconds] = queryTimeoutSeconds;
+            return standard
+                ? HiveMockServer.CreateStandard(stub, parameters)
+                : HiveMockServer.Create(stub, parameters);
+        }
+
+        private static void ShortenGracePeriod(HiveServer2Connection connection) =>
+            Assert.IsType<ThreadSafeClient>(connection.Client).ExecuteStatementCancellationGracePeriod = TimeSpan.FromMilliseconds(100);
+
+        private static async Task AssertQuerySucceeds(AdbcConnection connection)
+        {
+            using var statement = connection.CreateStatement();
+            statement.SqlQuery = "SELECT 42";
+            QueryResult result = await statement.ExecuteQueryAsync();
+            using var stream = result.Stream!;
+            using var batch = await stream.ReadNextRecordBatchAsync();
+            Assert.NotNull(batch);
+            Assert.Equal(42L, Assert.IsType<Int64Array>(batch.Column(0)).GetValue(0));
+        }
+
+        /// <summary>Holds ExecuteStatement responses on the server until released.</summary>
+        private sealed class ExecuteGate : IDisposable
+        {
+            private readonly TaskCompletionSource<bool> _received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly TaskCompletionSource<bool> _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public ExecuteGate()
+            {
+                Stub = new HiveServer2StubHandler
+                {
+                    OnExecuteStatement = _ =>
+                    {
+                        _received.TrySetResult(true);
+                        if (!_release.Task.Wait(TimeSpan.FromSeconds(15)))
+                        {
+                            throw new TimeoutException("The test did not release the server response.");
+                        }
+                        return MockResult.SingleBigint(42);
+                    },
+                };
+            }
+
+            public HiveServer2StubHandler Stub { get; }
+
+            public async Task WaitForRequestAsync() =>
+                Assert.Same(_received.Task, await Task.WhenAny(_received.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+
+            public void Release() => _release.TrySetResult(true);
+
+            public void Dispose() => Release();
+        }
+
+        private static HiveServer2Statement CreateStatement(AdbcConnection connection, bool runAsync = true) =>
+            new ConfiguredStatement((HiveServer2Connection)connection, request => request.RunAsync = runAsync);
+
+        /// <summary>A statement whose ExecuteStatement request can be customized, as derived drivers do.</summary>
+        private sealed class ConfiguredStatement : HiveServer2Statement
+        {
+            private readonly Action<TExecuteStatementReq> _configure;
+
+            public ConfiguredStatement(HiveServer2Connection connection, Action<TExecuteStatementReq> configure) : base(connection)
+            {
+                _configure = configure;
+            }
+
+            protected override void SetStatementProperties(TExecuteStatementReq statement)
+            {
+                base.SetStatementProperties(statement);
+                _configure(statement);
+            }
         }
 
         private static Dictionary<string, string> StandardParameters(HiveServer2StandardTestServer server)

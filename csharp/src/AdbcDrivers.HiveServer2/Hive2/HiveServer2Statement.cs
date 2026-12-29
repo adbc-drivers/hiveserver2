@@ -145,24 +145,28 @@ namespace AdbcDrivers.HiveServer2.Hive2
                 IResponse response = await ExecuteStatementAsync(cancellationToken); // --> get QueryTimeout +
 
                 TGetResultSetMetadataResp metadata;
-                if (response.DirectResults?.OperationStatus?.OperationState == TOperationState.FINISHED_STATE)
+                try
                 {
-                    // The initial response has result data so we don't need to poll
-                    metadata = response.DirectResults.ResultSetMetadata;
-                }
-                else
-                {
-                    try
+                    // A cancellation during ExecuteStatement is deferred so that we get the operation
+                    // handle; act on it now that there is something to cancel on the server.
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (response.DirectResults?.OperationStatus?.OperationState == TOperationState.FINISHED_STATE)
+                    {
+                        // The initial response has result data so we don't need to poll
+                        metadata = response.DirectResults.ResultSetMetadata;
+                    }
+                    else
                     {
                         await Connection.PollForResponseAsync(response.OperationHandle!, Connection.Client, PollTimeMilliseconds, cancellationToken); // + poll, up to QueryTimeout
                         metadata = await Connection.GetResultSetMetadataAsync(response.OperationHandle!, Connection.Client, cancellationToken);
                     }
-                    catch (Exception ex) when (IsCancellation(ex, cancellationToken))
-                    {
-                        // If the operation was cancelled, we need to cancel the operation on the server
-                        await CancelOperationAsync(activity, response.OperationHandle);
-                        throw;
-                    }
+                }
+                catch (Exception ex) when (IsCancellation(ex, cancellationToken))
+                {
+                    // If the operation was cancelled, we need to cancel the operation on the server
+                    await CancelOperationAsync(activity, response.OperationHandle);
+                    throw;
                 }
                 Schema schema = GetSchemaFromMetadata(metadata);
                 return new QueryResult(-1, Connection.NewReader(this, schema, response, metadata));

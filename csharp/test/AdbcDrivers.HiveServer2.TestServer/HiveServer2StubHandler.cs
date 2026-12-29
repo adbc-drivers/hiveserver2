@@ -77,6 +77,12 @@ namespace AdbcDrivers.HiveServer2.TestServer
         public Func<TGetCrossReferenceReq, MockResult> OnGetCrossReference { get; set; }
             = _ => MockResult.Empty(MockSchema.GetCrossReferenceSchema);
 
+        /// <summary>Handles of every operation the driver has asked to cancel, in order.</summary>
+        public ConcurrentQueue<Guid> CancelledOperations { get; } = new();
+
+        /// <summary>Handles of every operation started by <c>ExecuteStatement</c>, in order.</summary>
+        public ConcurrentQueue<Guid> ExecutedOperations { get; } = new();
+
         // Tracked operations
         private readonly ConcurrentDictionary<Guid, OperationEntry> _operations = new();
 
@@ -114,6 +120,7 @@ namespace AdbcDrivers.HiveServer2.TestServer
         public Task<TExecuteStatementResp> ExecuteStatement(TExecuteStatementReq req, CancellationToken cancellationToken = default)
         {
             var handle = RegisterOperation(TOperationType.EXECUTE_STATEMENT, OnExecuteStatement(req));
+            ExecutedOperations.Enqueue(GuidOf(handle));
             return Task.FromResult(new TExecuteStatementResp(Ok()) { OperationHandle = handle });
         }
 
@@ -227,8 +234,11 @@ namespace AdbcDrivers.HiveServer2.TestServer
             return Task.FromResult(new TCloseOperationResp(Ok()));
         }
 
-        public Task<TCancelOperationResp> CancelOperation(TCancelOperationReq req, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new TCancelOperationResp(Ok()));
+        public Task<TCancelOperationResp> CancelOperation(TCancelOperationReq req, CancellationToken cancellationToken = default)
+        {
+            CancelledOperations.Enqueue(GuidOf(req.OperationHandle));
+            return Task.FromResult(new TCancelOperationResp(Ok()));
+        }
 
         // Methods left unimplemented surface as TApplicationException on the wire
         // and are explicitly opted into by tests that need them.
