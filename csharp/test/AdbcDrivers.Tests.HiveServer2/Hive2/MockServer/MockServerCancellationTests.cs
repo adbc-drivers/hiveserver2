@@ -233,22 +233,72 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             Assert.Equal(gate.Stub.ExecutedOperations, gate.Stub.CancelledOperations);
         }
 
-        [Fact]
-        public async Task CancelWhileAwaitingDirectResults_CancelsOnServer()
+        public enum ExecuteOutcome
+        {
+            FinishedDirectResults,
+            FailedDirectResults,
+            ErrorStatus,
+        }
+
+        // Whatever the response says, a cancellation that was already requested must win: it is
+        // reported as such, and any operation the server returned is cancelled.
+        [Theory]
+        [InlineData(ExecuteOutcome.FinishedDirectResults)]
+        [InlineData(ExecuteOutcome.FailedDirectResults)]
+        [InlineData(ExecuteOutcome.ErrorStatus)]
+        public async Task CancelWhileAwaitingExecuteResponse_TakesPrecedenceOverOutcome(ExecuteOutcome outcome)
         {
             using var gate = new ExecuteGate();
-            using var scenario = CreateScenario(standard: false, gate.Stub);
+            using var server = new HiveServer2TestServer(gate.Stub);
+            var parameters = MockServerScenario.CopyParameters(HiveMockServer.DefaultParameters);
+            parameters[AdbcOptions.Uri] = server.Uri.AbsoluteUri;
+            using var connection = new CancellationTestConnection(parameters)
+            {
+                OnExecuteResponse = response => ApplyOutcome(response, outcome),
+            };
+            await connection.OpenAsync();
             using var statement = new ConfiguredStatement(
-                (HiveServer2Connection)scenario.Connection,
-                request => request.GetDirectResults = new TSparkGetDirectResults(maxRows: 100));
+                connection, request => request.GetDirectResults = new TSparkGetDirectResults(maxRows: 100));
             statement.SqlQuery = "SELECT 42";
             Task execution = statement.ExecuteQueryAsync().AsTask();
             await gate.WaitForRequestAsync();
             statement.Cancel();
             gate.Release();
+
             await Assert.ThrowsAsync<TimeoutException>(() => execution);
             Assert.Single(gate.Stub.ExecutedOperations);
             Assert.Equal(gate.Stub.ExecutedOperations, gate.Stub.CancelledOperations);
+            Assert.DoesNotContain("GetOperationStatus", connection.Protocol.Requests);
+        }
+
+        private static void ApplyOutcome(TExecuteStatementResp response, ExecuteOutcome outcome)
+        {
+            var success = new TStatus(TStatusCode.SUCCESS_STATUS);
+            switch (outcome)
+            {
+                case ExecuteOutcome.FinishedDirectResults:
+                    response.DirectResults = new TSparkDirectResults
+                    {
+                        OperationStatus = new TGetOperationStatusResp(success) { OperationState = TOperationState.FINISHED_STATE },
+                        ResultSetMetadata = new TGetResultSetMetadataResp(success) { Schema = new TTableSchema(new List<TColumnDesc>()) },
+                    };
+                    break;
+                case ExecuteOutcome.FailedDirectResults:
+                    response.DirectResults = new TSparkDirectResults
+                    {
+                        OperationStatus = new TGetOperationStatusResp(success)
+                        {
+                            OperationState = TOperationState.ERROR_STATE,
+                            DisplayMessage = "statement failed",
+                        },
+                    };
+                    break;
+                case ExecuteOutcome.ErrorStatus:
+                    response.Status = new TStatus(TStatusCode.ERROR_STATUS) { ErrorMessage = "statement failed" };
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(outcome));
+            }
         }
 
         [Theory]
@@ -656,11 +706,40 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
 
             public CancellationTestProtocol Protocol { get; private set; } = null!;
 
+            /// <summary>
+            /// Alters ExecuteStatement responses as they are received. The test server's Thrift
+            /// definitions don't include direct results, so it can't send them itself.
+            /// </summary>
+            public Action<TExecuteStatementResp>? OnExecuteResponse { get; set; }
+
+            protected override TCLIService.IAsync CreateTCLIServiceClient(TProtocol protocol) =>
+                OnExecuteResponse == null
+                    ? base.CreateTCLIServiceClient(protocol)
+                    : new ThreadSafeClient(new ResponseAlteringClient(protocol, OnExecuteResponse));
+
             protected override async Task<TProtocol> CreateProtocolAsync(
                 TTransport transport, CancellationToken cancellationToken = default)
             {
                 Protocol = new CancellationTestProtocol(await base.CreateProtocolAsync(transport, cancellationToken));
                 return Protocol;
+            }
+        }
+
+        private sealed class ResponseAlteringClient : TCLIService.Client, TCLIService.IAsync
+        {
+            private readonly Action<TExecuteStatementResp> _alter;
+
+            public ResponseAlteringClient(TProtocol protocol, Action<TExecuteStatementResp> alter) : base(protocol)
+            {
+                _alter = alter;
+            }
+
+            async Task<TExecuteStatementResp> TCLIService.IAsync.ExecuteStatement(
+                TExecuteStatementReq request, CancellationToken cancellationToken)
+            {
+                TExecuteStatementResp response = await ExecuteStatement(request, cancellationToken);
+                _alter(response);
+                return response;
             }
         }
 
