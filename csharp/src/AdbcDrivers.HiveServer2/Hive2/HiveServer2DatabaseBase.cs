@@ -49,7 +49,8 @@ namespace AdbcDrivers.HiveServer2.Hive2
             HiveServer2Connection connection = NewConnection(MergeProperties(options));
             try
             {
-                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                // Thrift opens the transport without going through ThreadSafeClient.
+                await ContextFree.RunAsync(() => connection.OpenAsync(cancellationToken)).ConfigureAwait(false);
             }
             catch
             {

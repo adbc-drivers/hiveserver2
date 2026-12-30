@@ -50,6 +50,16 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             GetInfo,
             DisposeReader,
             DisposeConnection,
+
+            // Blocking on an async call works too. Reading results has no other blocking form.
+            ConnectAsync,
+            ExecuteQueryAsync,
+            ExecuteUpdateAsync,
+            GetObjectsAsync,
+            GetTableSchemaAsync,
+            GetTableTypesAsync,
+            GetInfoAsync,
+            ReadNextRecordBatchAsync,
         }
 
         public static IEnumerable<object[]> Calls()
@@ -169,6 +179,23 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
                     return stream.Dispose;
                 case Call.DisposeConnection:
                     return connection.Dispose;
+                case Call.ConnectAsync:
+                    return () => scenario.Database.ConnectAsync(null).GetAwaiter().GetResult();
+                case Call.ExecuteQueryAsync:
+                    return () => statement.ExecuteQueryAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+                case Call.ExecuteUpdateAsync:
+                    return () => statement.ExecuteUpdateAsync(CancellationToken.None).GetAwaiter().GetResult();
+                case Call.GetObjectsAsync:
+                    return () => connection.GetObjectsAsync(AdbcConnection.GetObjectsDepth.Catalogs, null, null, null, null, null).GetAwaiter().GetResult();
+                case Call.GetTableSchemaAsync:
+                    return () => connection.GetTableSchemaAsync("main", "public", "events").GetAwaiter().GetResult();
+                case Call.GetTableTypesAsync:
+                    return () => connection.GetTableTypesAsync().GetAwaiter().GetResult();
+                case Call.GetInfoAsync:
+                    return () => connection.GetInfoAsync(new[] { AdbcInfoCode.VendorName }).GetAwaiter().GetResult();
+                case Call.ReadNextRecordBatchAsync:
+                    IArrowArrayStream results = (await statement.ExecuteQueryAsync()).Stream!;
+                    return () => results.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult();
                 default:
                     throw new ArgumentOutOfRangeException(nameof(call));
             }
