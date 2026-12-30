@@ -148,6 +148,38 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             Assert.NotNull(tableTypes);
         }
 
+        /// <summary>
+        /// Thrift's TLS transport ignores the token when opening and recreates its socket if
+        /// it was already closed, so a token that fired first must stop the open entirely.
+        /// </summary>
+        [Fact]
+        public async Task StandardTls_PreCancelledToken_DoesNotConnect()
+        {
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            try
+            {
+                var parameters = MockServerScenario.CopyParameters(HiveMockServer.DefaultStandardParameters);
+                parameters[HiveServer2Parameters.HostName] = "127.0.0.1";
+                parameters[HiveServer2Parameters.Port] = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port.ToString(CultureInfo.InvariantCulture);
+                parameters[StandardTlsOptions.IsTlsEnabled] = "true";
+                using AdbcDatabase database = new HiveServer2Driver().Open(parameters);
+
+                using var cts = new CancellationTokenSource();
+                cts.Cancel();
+                Task<AdbcConnection> connect = database.ConnectAsync(parameters, cts.Token);
+
+                Assert.Same(connect, await Task.WhenAny(connect, Task.Delay(s_waitLimit)));
+                OperationCanceledException ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connect);
+                Assert.Equal(cts.Token, ex.CancellationToken);
+                Assert.False(listener.Pending(), "The driver connected even though the token was already cancelled.");
+            }
+            finally
+            {
+                listener.Stop();
+            }
+        }
+
         [Fact]
         public async Task Standard_CallerCancellation_InterruptsSaslHandshake()
         {
