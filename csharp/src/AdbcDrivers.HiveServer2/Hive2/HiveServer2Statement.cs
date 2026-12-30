@@ -1077,7 +1077,10 @@ namespace AdbcDrivers.HiveServer2.Hive2
             {
                 return;
             }
-            using CancellationTokenSource cancellationTokenSource = ApacheUtility.GetCancellationTokenSource(QueryTimeoutSeconds, ApacheUtility.TimeUnit.Seconds);
+            // Don't use the query timeout: it may be unlimited, and the caller is waiting to be told about
+            // the cancellation.
+            using CancellationTokenSource cancellationTokenSource = new(
+                (Client as ThreadSafeClient)?.CancellationGracePeriod ?? ThreadSafeClient.s_defaultCancellationGracePeriod);
             try
             {
                 activity?.AddEvent(

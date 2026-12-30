@@ -37,6 +37,8 @@ namespace AdbcDrivers.HiveServer2.Hive2
     /// </summary>
     internal class ThreadSafeClient : IDisposable, TCLIService.IAsync
     {
+        internal static readonly TimeSpan s_defaultCancellationGracePeriod = TimeSpan.FromSeconds(10);
+
         private readonly TCLIService.IAsync _client;
         private readonly TTransport? _transport;
         private readonly SemaphoreSlim _semaphore = new SemaphoreSlim(1, 1);
@@ -44,14 +46,15 @@ namespace AdbcDrivers.HiveServer2.Hive2
         private bool _disposed = false;
 
         /// <summary>
-        /// How long an <c>ExecuteStatement</c> request that has already started, and that the server
-        /// is expected to answer before the statement completes, may keep running after its token is
-        /// cancelled. Abandoning the request immediately would lose the operation handle, leaving no
-        /// way to stop the statement on the server. Cancelling and closing the operation once the
-        /// response has arrived is limited to the same amount of time again, so that an unresponsive
-        /// server can't block the caller indefinitely.
+        /// How long a request that has already started may keep running after its token is cancelled, if
+        /// abandoning it immediately would leave no way to stop the statement on the server. This applies
+        /// to <c>ExecuteStatement</c>, when the server is expected to answer before the statement
+        /// completes, because only the response has the operation handle. It also applies to
+        /// <c>GetOperationStatus</c> on a socket, because abandoning that closes the connection needed to
+        /// cancel the operation. Cancelling the operation once the response has arrived is limited to the
+        /// same amount of time again, so that an unresponsive server can't block the caller indefinitely.
         /// </summary>
-        internal TimeSpan ExecuteStatementCancellationGracePeriod { get; set; } = TimeSpan.FromSeconds(10);
+        internal TimeSpan CancellationGracePeriod { get; set; } = s_defaultCancellationGracePeriod;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ThreadSafeClient"/> class.
@@ -74,7 +77,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <param name="abandonResult">
         /// If set, a cancellation that arrives after the operation has started doesn't interrupt it until
-        /// <see cref="ExecuteStatementCancellationGracePeriod"/> has passed. If the operation completes in
+        /// <see cref="CancellationGracePeriod"/> has passed. If the operation completes in
         /// that time, this is called to clean up its result, before any other operation can use the
         /// connection. Cancellation before the operation starts always takes effect immediately.
         /// </param>
@@ -96,7 +99,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
                         AdbcStatusCode.InvalidState);
                 }
 
-                TimeSpan gracePeriod = ExecuteStatementCancellationGracePeriod;
+                TimeSpan gracePeriod = CancellationGracePeriod;
                 using CancellationTokenSource? deferred = abandonResult != null ? new CancellationTokenSource() : null;
                 using CancellationTokenRegistration deferral = deferred != null
                     ? cancellationToken.Register(() => deferred.CancelAfter(gracePeriod))
@@ -212,7 +215,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
 
         /// <summary>
         /// Executes a statement. If <paramref name="cancellationToken"/> is cancelled once the request has
-        /// started, this waits up to <see cref="ExecuteStatementCancellationGracePeriod"/> for the response
+        /// started, this waits up to <see cref="CancellationGracePeriod"/> for the response
         /// so that the operation can be cancelled and closed on the server before reporting the cancellation.
         /// </summary>
         /// <remarks>
@@ -283,10 +286,24 @@ namespace AdbcDrivers.HiveServer2.Hive2
             return ExecuteOperationAsync((client, token) => client.GetCrossReference(req, token), cancellationToken);
         }
 
-        /// <inheritdoc/>
+        /// <summary>
+        /// Gets the status of an operation. On a socket, if <paramref name="cancellationToken"/> is cancelled
+        /// once the request has started, this waits up to <see cref="CancellationGracePeriod"/> for the
+        /// response before reporting the cancellation, so that the connection can still be used to cancel
+        /// the operation.
+        /// </summary>
+        /// <remarks>
+        /// Hive holds the request open for up to <c>hive.server2.long.polling.timeout</c> (5 seconds by
+        /// default) while the operation is running. Over HTTP, abandoning the request doesn't affect later
+        /// ones, so cancellation interrupts it immediately.
+        /// </remarks>
         public Task<TGetOperationStatusResp> GetOperationStatus(TGetOperationStatusReq req, CancellationToken cancellationToken = default)
         {
-            return ExecuteOperationAsync((client, token) => client.GetOperationStatus(req, token), cancellationToken);
+            return ExecuteOperationAsync(
+                (client, token) => client.GetOperationStatus(req, token),
+                cancellationToken,
+                // There is nothing to clean up here; the caller cancels the operation.
+                _transport != null ? (_, _) => Task.CompletedTask : null);
         }
 
         /// <inheritdoc/>
