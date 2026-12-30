@@ -35,6 +35,7 @@ namespace AdbcDrivers.HiveServer2
         private const int NotCancelled = 0;
         private const int CauseTimeout = 1;
         private const int CauseCaller = 2;
+        private const int CauseCancelMethod = 3;
 
         private static readonly Action<object?> s_onTimeout = state => ((TimeoutOrCallerTokenSource)state!).Fire(CauseTimeout);
         private static readonly Action<object?> s_onCaller = state => ((TimeoutOrCallerTokenSource)state!).Fire(CauseCaller);
@@ -47,6 +48,8 @@ namespace AdbcDrivers.HiveServer2
 
         public TimeoutOrCallerTokenSource(TimeSpan timeout, CancellationToken callerToken)
         {
+            CallerToken = callerToken;
+
             // Register on the caller first: if it is already cancelled the callback runs
             // synchronously here and the caller is recorded as the cause.
             _callerRegistration = callerToken.Register(s_onCaller, this);
@@ -57,8 +60,16 @@ namespace AdbcDrivers.HiveServer2
         /// <summary>The token to pass to the operation.</summary>
         public CancellationToken Token => _combined.Token;
 
-        /// <summary>True when the caller's token fired before the timeout.</summary>
+        /// <summary>The caller's token, for reporting a cancellation that it caused.</summary>
+        public CancellationToken CallerToken { get; }
+
+        /// <summary>True when the caller's token fired before anything else cancelled <see cref="Token"/>.</summary>
         public bool IsCancelledByCaller => Volatile.Read(ref _cause) == CauseCaller;
+
+        /// <summary>
+        /// Cancels <see cref="Token"/> for a reason other than the timeout or the caller's token.
+        /// </summary>
+        public void Cancel() => Fire(CauseCancelMethod);
 
         private void Fire(int cause)
         {
