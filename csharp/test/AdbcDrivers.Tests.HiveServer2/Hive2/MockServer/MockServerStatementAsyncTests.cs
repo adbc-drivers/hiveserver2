@@ -85,6 +85,45 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             await Assert.ThrowsAsync<TimeoutException>(() => execution);
         }
 
+        /// <summary>
+        /// The driver closes a failed operation before reporting the failure. Cancelling while it does
+        /// so must not hide the server's error.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task CallerCancellationDuringCleanup_PreservesServerError(bool standard, bool update)
+        {
+            using var scenario = Create(standard);
+            var closing = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            scenario.Stub.OnGetOperationStatus = _ => Reference.TOperationState.ERROR_STATE;
+            scenario.Stub.OnCloseOperation = () =>
+            {
+                closing.TrySetResult(true);
+                return release.Task;
+            };
+            using var statement = CreateStatement(scenario);
+
+            using var cts = new CancellationTokenSource();
+            Task execution = Execute(statement, update, cts.Token);
+            try
+            {
+                await CompletesAsync(closing.Task);
+                cts.Cancel();
+            }
+            finally
+            {
+                release.TrySetResult(true);
+            }
+
+            await CompletesAsync(execution);
+            HiveServer2Exception ex = await Assert.ThrowsAsync<HiveServer2Exception>(() => execution);
+            Assert.Equal(AdbcStatusCode.InternalError, ex.Status);
+        }
+
         [Fact]
         public async Task CancelMethod_IsNotReportedAsCallerCancellation()
         {

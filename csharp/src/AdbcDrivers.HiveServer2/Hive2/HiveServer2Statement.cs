@@ -198,7 +198,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
             {
                 return await ExecuteQueryAsyncInternal(ts.Token);
             }
-            catch (Exception ex) when (ts.IsCancelledByCaller)
+            catch (Exception ex) when (ts.IsCancelledByCaller && IsCancellation(ex, ts.Token))
             {
                 throw ExecutionCancelled(ex, ts.CallerToken);
             }
@@ -295,7 +295,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
                 {
                     return await ExecuteUpdateAsyncInternal(ts.Token);
                 }
-                catch (Exception ex) when (ts.IsCancelledByCaller)
+                catch (Exception ex) when (ts.IsCancelledByCaller && IsCancellation(ex, ts.Token))
                 {
                     throw ExecutionCancelled(ex, ts.CallerToken);
                 }
