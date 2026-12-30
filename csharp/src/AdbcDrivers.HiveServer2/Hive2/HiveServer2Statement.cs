@@ -166,6 +166,8 @@ namespace AdbcDrivers.HiveServer2.Hive2
                     }
                     catch (Exception ex) when (!ApacheUtility.ContainsException(ex, out OperationAbandonedException? _))
                     {
+                        // The outcome is known; a cancellation during the cleanup must not change it.
+                        SettleTokenSource();
                         // There won't be a reader to close the operation. If it was cancelled, it may also
                         // still be running on the server.
                         await CleanUpOperationAsync(response, cancel: IsCancellation(ex, cancellationToken));
@@ -1141,6 +1143,14 @@ namespace AdbcDrivers.HiveServer2.Hive2
             {
                 // Cancel any running execution
                 _executeTokenSource?.Cancel();
+            }
+        }
+
+        private void SettleTokenSource()
+        {
+            lock (_tokenSourceLock)
+            {
+                _executeTokenSource?.Settle();
             }
         }
 

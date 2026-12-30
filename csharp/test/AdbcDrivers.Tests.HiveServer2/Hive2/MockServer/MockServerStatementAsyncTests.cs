@@ -87,19 +87,25 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
 
         /// <summary>
         /// The driver closes a failed operation before reporting the failure. Cancelling while it does
-        /// so must not hide the server's error.
+        /// so must not hide the server's error, or a timeout that the server noticed first.
         /// </summary>
         [Theory]
-        [InlineData(false, false)]
-        [InlineData(false, true)]
-        [InlineData(true, false)]
-        [InlineData(true, true)]
-        public async Task CallerCancellationDuringCleanup_PreservesServerError(bool standard, bool update)
+        [InlineData(false, false, false)]
+        [InlineData(false, true, false)]
+        [InlineData(true, false, false)]
+        [InlineData(true, true, false)]
+        [InlineData(false, false, true)]
+        [InlineData(false, true, true)]
+        [InlineData(true, false, true)]
+        [InlineData(true, true, true)]
+        public async Task CallerCancellationDuringCleanup_PreservesServerError(bool standard, bool update, bool serverTimeout)
         {
             using var scenario = Create(standard);
             var closing = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            scenario.Stub.OnGetOperationStatus = _ => Reference.TOperationState.ERROR_STATE;
+            scenario.Stub.OnGetOperationStatus = _ => serverTimeout
+                ? Reference.TOperationState.TIMEDOUT_STATE
+                : Reference.TOperationState.ERROR_STATE;
             scenario.Stub.OnCloseOperation = () =>
             {
                 closing.TrySetResult(true);
@@ -120,8 +126,15 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             }
 
             await CompletesAsync(execution);
-            HiveServer2Exception ex = await Assert.ThrowsAsync<HiveServer2Exception>(() => execution);
-            Assert.Equal(AdbcStatusCode.InternalError, ex.Status);
+            if (serverTimeout)
+            {
+                await Assert.ThrowsAsync<TimeoutException>(() => execution);
+            }
+            else
+            {
+                HiveServer2Exception ex = await Assert.ThrowsAsync<HiveServer2Exception>(() => execution);
+                Assert.Equal(AdbcStatusCode.InternalError, ex.Status);
+            }
         }
 
         [Fact]

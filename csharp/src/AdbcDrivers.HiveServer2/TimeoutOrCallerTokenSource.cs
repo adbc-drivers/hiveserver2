@@ -36,6 +36,7 @@ namespace AdbcDrivers.HiveServer2
         private const int CauseTimeout = 1;
         private const int CauseCaller = 2;
         private const int CauseCancelMethod = 3;
+        private const int Settled = 4;
 
         private static readonly Action<object?> s_onTimeout = state => ((TimeoutOrCallerTokenSource)state!).Fire(CauseTimeout);
         private static readonly Action<object?> s_onCaller = state => ((TimeoutOrCallerTokenSource)state!).Fire(CauseCaller);
@@ -70,6 +71,13 @@ namespace AdbcDrivers.HiveServer2
         /// Cancels <see cref="Token"/> for a reason other than the timeout or the caller's token.
         /// </summary>
         public void Cancel() => Fire(CauseCancelMethod);
+
+        /// <summary>
+        /// Ignores any cancellation that hasn't happened yet. Call this once the operation has failed
+        /// but before awaiting any cleanup, so that a cancellation during the cleanup isn't mistaken
+        /// for the cause of the failure.
+        /// </summary>
+        public void Settle() => Interlocked.CompareExchange(ref _cause, Settled, NotCancelled);
 
         private void Fire(int cause)
         {
