@@ -837,6 +837,14 @@ namespace AdbcDrivers.HiveServer2.Hive2
                     new("hive2.thrift.operation_state", statusResponse.OperationState.ToString()),
                 ]);
 
+                if (statusResponse.OperationState == TOperationState.TIMEDOUT_STATE)
+                {
+                    // The server enforces the same query timeout, and can report it before our own token
+                    // fires. Callers translate this to a TimeoutException, as they do for the token.
+                    ErrorKindClassifier.Tag(activity, HiveServer2.ActivityKeys.Db.ErrorKindValues.QueryTimeout);
+                    throw new OperationCanceledException("The server reported that the operation timed out.");
+                }
+
                 // Must be in the finished state to be valid. If not, typically a server error or timeout has occurred.
                 if (statusResponse.OperationState != TOperationState.FINISHED_STATE)
                 {

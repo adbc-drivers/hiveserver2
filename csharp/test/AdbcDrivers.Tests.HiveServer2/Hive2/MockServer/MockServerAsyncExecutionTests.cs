@@ -94,6 +94,27 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             Assert.True(polls >= 4, $"Expected the driver to poll until the operation finished, but it polled {polls} time(s).");
         }
 
+        /// <summary>
+        /// The server enforces the query timeout too, so it can report the timeout before the driver's own
+        /// timer fires. Callers should see the same exception either way.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OperationTimedOutOnServer_ThrowsTimeoutException(bool update)
+        {
+            var stub = new HiveServer2StubHandler { OnGetOperationStatus = _ => TOperationState.TIMEDOUT_STATE };
+            using var scenario = HiveMockServer.Create(stub);
+            using var statement = scenario.NewStatement();
+            statement.SqlQuery = "SELECT 42";
+
+            await Assert.ThrowsAsync<TimeoutException>(async () =>
+            {
+                if (update) await statement.ExecuteUpdateAsync();
+                else await statement.ExecuteQueryAsync();
+            });
+        }
+
         private static async Task AssertQueryReturns42(MockServerScenario scenario)
         {
             using var statement = scenario.NewStatement();
