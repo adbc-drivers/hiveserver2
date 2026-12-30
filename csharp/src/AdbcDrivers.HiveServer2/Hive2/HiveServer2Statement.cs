@@ -290,36 +290,41 @@ namespace AdbcDrivers.HiveServer2.Hive2
 
         public override async Task<UpdateResult> ExecuteUpdateAsync()
         {
-            return await this.TraceContextFreeAsync(async activity =>
+            // Set this up before anything can run on another thread, so that Cancel() works as soon as
+            // this returns.
+            TimeoutOrCallerTokenSource ts = SetTokenSource();
+            try
             {
-                TimeoutOrCallerTokenSource ts = SetTokenSource();
-                try
+                return await this.TraceContextFreeAsync(async activity =>
                 {
-                    return await ExecuteUpdateAsyncInternal(ts.Token).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ts.IsCancelledByCaller && IsCancellation(ex, ts.Token))
-                {
-                    throw ExecutionCancelled(ex, ts.CallerToken);
-                }
-                catch (Exception ex) when (IsCancellation(ex, ts.Token))
-                {
-                    // We can't safely distinguish query_timeout from user_cancel
-                    // here: the statement-level CTS has a CancelAfter timer AND
-                    // the parent driver can call Statement.Cancel() (which also
-                    // triggers ts.Token). Disambiguating requires cross-layer
-                    // state and is deferred per adbc-drivers/databricks#481.
-                    throw new TimeoutException("The query execution timed out or was cancelled. Consider increasing the query timeout value.", ex);
-                }
-                catch (Exception ex) when (ex is not HiveServer2Exception)
-                {
-                    ErrorKindClassifier.Tag(activity, ex);
-                    throw new HiveServer2Exception($"An unexpected error occurred while fetching results. '{ApacheUtility.FormatExceptionMessage(ex)}'", ex);
-                }
-                finally
-                {
-                    DisposeTokenSource();
-                }
-            }, ClassName + "." + nameof(ExecuteUpdateAsync)).ConfigureAwait(false);
+                    try
+                    {
+                        return await ExecuteUpdateAsyncInternal(ts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ts.IsCancelledByCaller && IsCancellation(ex, ts.Token))
+                    {
+                        throw ExecutionCancelled(ex, ts.CallerToken);
+                    }
+                    catch (Exception ex) when (IsCancellation(ex, ts.Token))
+                    {
+                        // We can't safely distinguish query_timeout from user_cancel
+                        // here: the statement-level CTS has a CancelAfter timer AND
+                        // the parent driver can call Statement.Cancel() (which also
+                        // triggers ts.Token). Disambiguating requires cross-layer
+                        // state and is deferred per adbc-drivers/databricks#481.
+                        throw new TimeoutException("The query execution timed out or was cancelled. Consider increasing the query timeout value.", ex);
+                    }
+                    catch (Exception ex) when (ex is not HiveServer2Exception)
+                    {
+                        ErrorKindClassifier.Tag(activity, ex);
+                        throw new HiveServer2Exception($"An unexpected error occurred while fetching results. '{ApacheUtility.FormatExceptionMessage(ex)}'", ex);
+                    }
+                }, ClassName + "." + nameof(ExecuteUpdateAsync)).ConfigureAwait(false);
+            }
+            finally
+            {
+                DisposeTokenSource();
+            }
         }
 
         public override void SetOption(string key, string value)

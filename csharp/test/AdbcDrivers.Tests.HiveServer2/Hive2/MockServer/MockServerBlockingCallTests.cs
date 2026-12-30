@@ -22,6 +22,7 @@ using AdbcDrivers.Tests.HiveServer2.MockServer;
 using Apache.Arrow.Adbc;
 using Apache.Arrow.Ipc;
 using Xunit;
+using Reference = Apache.Hive.Service.Rpc.Thrift.Reference;
 
 namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
 {
@@ -76,13 +77,15 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
         public async Task CompletesOnThreadWithSynchronizationContext(Call call, bool standard)
         {
             MockServerScenario scenario = Create(standard);
-            Action action = await PrepareAsync(scenario, call);
+            Func<IDisposable?> action = await PrepareAsync(scenario, call);
+            IDisposable? result = null;
 
             await RunOnBlockedContextAsync(context =>
             {
-                action();
+                result = action();
                 Assert.Same(context, SynchronizationContext.Current);
             });
+            result?.Dispose();
             scenario.Dispose();
         }
 
@@ -91,11 +94,12 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
         public async Task CompletesOnExclusiveTaskScheduler(Call call, bool standard)
         {
             MockServerScenario scenario = Create(standard);
-            Action action = await PrepareAsync(scenario, call);
+            Func<IDisposable?> action = await PrepareAsync(scenario, call);
 
             var scheduler = new ConcurrentExclusiveSchedulerPair().ExclusiveScheduler;
-            Task task = Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.None, scheduler);
+            Task<IDisposable?> task = Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.None, scheduler);
             await CompletesAsync(task);
+            (await task)?.Dispose();
             scenario.Dispose();
         }
 
@@ -120,14 +124,45 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             AdbcStatement statement = scenario.Connection.CreateStatement();
             statement.SqlQuery = "SELECT 42";
 
+            Task<QueryResult>? query = null;
             await RunOnBlockedContextAsync(context =>
             {
-                _ = statement.ExecuteQueryAsync().AsTask();
+                query = statement.ExecuteQueryAsync().AsTask();
                 Assert.Same(context, SynchronizationContext.Current);
                 Assert.True(received.Wait(s_waitLimit), "The server never received the request.");
                 using var timer = new Timer(_ => release.Set(), null, 200, Timeout.Infinite);
                 scenario.Connection.GetTableTypes().Dispose();
             });
+            await CompletesAsync(query!);
+            (await query!).Stream!.Dispose();
+            scenario.Dispose();
+        }
+
+        /// <summary>
+        /// The work may start on another thread after the call has returned. A cancellation before then
+        /// must still take effect.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task CancelRightAfterAsyncCallTakesEffect(bool standard, bool update)
+        {
+            MockServerScenario scenario = Create(standard);
+            scenario.Stub.OnGetOperationStatus = _ => Reference.TOperationState.RUNNING_STATE;
+            AdbcStatement statement = scenario.Connection.CreateStatement();
+            statement.SqlQuery = "SELECT 42";
+
+            Task? execution = null;
+            await RunOnBlockedContextAsync(_ =>
+            {
+                execution = update ? statement.ExecuteUpdateAsync() : statement.ExecuteQueryAsync().AsTask();
+                statement.Cancel();
+            });
+
+            Assert.True(await Task.WhenAny(execution!, Task.Delay(s_waitLimit)) == execution, "The cancellation was lost.");
+            await Assert.ThrowsAsync<TimeoutException>(() => execution!);
             scenario.Dispose();
         }
 
@@ -152,8 +187,11 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             return scenario;
         }
 
-        /// <summary>Does whatever the call needs beforehand, so that only the call itself runs on the test's thread.</summary>
-        private static async Task<Action> PrepareAsync(MockServerScenario scenario, Call call)
+        /// <summary>
+        /// Does whatever the call needs beforehand, so that only the call itself runs on the blocked thread.
+        /// The call returns anything that has to be disposed afterwards.
+        /// </summary>
+        private static async Task<Func<IDisposable?>> PrepareAsync(MockServerScenario scenario, Call call)
         {
             AdbcConnection connection = scenario.Connection;
             AdbcStatement statement = connection.CreateStatement();
@@ -163,32 +201,32 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
                 case Call.Connect:
                     return () => scenario.Database.Connect(null);
                 case Call.ExecuteQuery:
-                    return () => statement.ExecuteQuery();
+                    return () => statement.ExecuteQuery().Stream;
                 case Call.ExecuteUpdate:
-                    return () => statement.ExecuteUpdate();
+                    return () => NoResult(() => statement.ExecuteUpdate());
                 case Call.GetObjects:
                     return () => connection.GetObjects(AdbcConnection.GetObjectsDepth.Catalogs, null, null, null, null, null);
                 case Call.GetTableSchema:
-                    return () => connection.GetTableSchema("main", "public", "events");
+                    return () => NoResult(() => connection.GetTableSchema("main", "public", "events"));
                 case Call.GetTableTypes:
                     return () => connection.GetTableTypes();
                 case Call.GetInfo:
                     return () => connection.GetInfo(new[] { AdbcInfoCode.VendorName });
                 case Call.DisposeReader:
                     IArrowArrayStream stream = (await statement.ExecuteQueryAsync()).Stream!;
-                    return stream.Dispose;
+                    return () => NoResult(stream.Dispose);
                 case Call.DisposeConnection:
-                    return connection.Dispose;
+                    return () => NoResult(connection.Dispose);
                 case Call.ConnectAsync:
                     return () => scenario.Database.ConnectAsync(null).GetAwaiter().GetResult();
                 case Call.ExecuteQueryAsync:
-                    return () => statement.ExecuteQueryAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+                    return () => statement.ExecuteQueryAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult().Stream;
                 case Call.ExecuteUpdateAsync:
-                    return () => statement.ExecuteUpdateAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    return () => NoResult(() => statement.ExecuteUpdateAsync(CancellationToken.None).GetAwaiter().GetResult());
                 case Call.GetObjectsAsync:
                     return () => connection.GetObjectsAsync(AdbcConnection.GetObjectsDepth.Catalogs, null, null, null, null, null).GetAwaiter().GetResult();
                 case Call.GetTableSchemaAsync:
-                    return () => connection.GetTableSchemaAsync("main", "public", "events").GetAwaiter().GetResult();
+                    return () => NoResult(() => connection.GetTableSchemaAsync("main", "public", "events").GetAwaiter().GetResult());
                 case Call.GetTableTypesAsync:
                     return () => connection.GetTableTypesAsync().GetAwaiter().GetResult();
                 case Call.GetInfoAsync:
@@ -199,6 +237,12 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
                 default:
                     throw new ArgumentOutOfRangeException(nameof(call));
             }
+        }
+
+        private static IDisposable? NoResult(Action action)
+        {
+            action();
+            return null;
         }
 
         private static async Task RunOnBlockedContextAsync(Action<SynchronizationContext> action)
