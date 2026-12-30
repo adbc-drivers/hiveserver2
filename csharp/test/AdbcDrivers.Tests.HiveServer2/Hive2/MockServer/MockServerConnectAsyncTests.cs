@@ -24,6 +24,8 @@ using AdbcDrivers.HiveServer2.TestServer;
 using AdbcDrivers.Tests.HiveServer2.MockServer;
 using Apache.Arrow;
 using Apache.Arrow.Adbc;
+using Thrift.Protocol;
+using Thrift.Transport;
 using Xunit;
 
 namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
@@ -177,6 +179,55 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             finally
             {
                 listener.Stop();
+            }
+        }
+
+        /// <summary>
+        /// The token can also fire after the driver last checked it but before Thrift opens the
+        /// TLS transport. The replacement socket must be closed too, or a server that never
+        /// answers the TLS handshake would leave the connect pending forever.
+        /// </summary>
+        [Fact]
+        public async Task StandardTls_TokenFiresJustBeforeOpen_DoesNotHang()
+        {
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            try
+            {
+                var parameters = MockServerScenario.CopyParameters(HiveMockServer.DefaultStandardParameters);
+                parameters[HiveServer2Parameters.HostName] = "127.0.0.1";
+                parameters[HiveServer2Parameters.Port] = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port.ToString(CultureInfo.InvariantCulture);
+                parameters[StandardTlsOptions.IsTlsEnabled] = "true";
+
+                using var cts = new CancellationTokenSource();
+                using var connection = new CancelBeforeOpenConnection(parameters, cts);
+                Task open = connection.OpenAsync(cts.Token);
+
+                Assert.Same(open, await Task.WhenAny(open, Task.Delay(s_waitLimit)));
+                OperationCanceledException ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => open);
+                Assert.Equal(cts.Token, ex.CancellationToken);
+            }
+            finally
+            {
+                listener.Stop();
+            }
+        }
+
+        /// <summary>Cancels the token immediately before the transport is opened.</summary>
+        private sealed class CancelBeforeOpenConnection : HiveServer2StandardConnection
+        {
+            private readonly CancellationTokenSource _cts;
+
+            public CancelBeforeOpenConnection(IReadOnlyDictionary<string, string> properties, CancellationTokenSource cts)
+                : base(properties)
+            {
+                _cts = cts;
+            }
+
+            protected override Task<TProtocol> CreateProtocolAsync(TTransport transport, CancellationToken cancellationToken = default)
+            {
+                _cts.Cancel();
+                return base.CreateProtocolAsync(transport, cancellationToken);
             }
         }
 

@@ -494,11 +494,17 @@ namespace AdbcDrivers.HiveServer2.Hive2
             {
                 using (cancellationToken.Register(static state => CloseQuietly((TTransport)state!), transport))
                 {
-                    // If the token fired before the registration, the transport was closed before it
-                    // was opened. TTlsSocketTransport.OpenAsync ignores the token and replaces a closed
-                    // socket, so without this check it would connect with nothing left to interrupt it.
                     cancellationToken.ThrowIfCancellationRequested();
-                    TProtocol protocol = await CreateProtocolAsync(transport, cancellationToken).ConfigureAwait(false);
+                    Task<TProtocol> opening = CreateProtocolAsync(transport, cancellationToken);
+                    // TTlsSocketTransport.OpenAsync ignores the token, and replaces its socket if the
+                    // callback above already closed it. It does that before its first await, so by now
+                    // any replacement exists: close it here if the token has fired. If the token fires
+                    // later, the callback closes it.
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        CloseQuietly(transport);
+                    }
+                    TProtocol protocol = await opening.ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
                     return protocol;
                 }
