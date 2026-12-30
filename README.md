@@ -68,8 +68,8 @@ statement on the server:
 
 If such a request is cancelled or times out while in flight, the driver waits up to 10
 seconds for the server's response. If it arrives in time, the driver spends up to another
-10 seconds cancelling the operation, and the connection stays usable if the server
-answers. If the server doesn't answer in time, the request is abandoned, the statement
+10 seconds cancelling and closing the operation, and the connection stays usable if the
+server answers. If the server doesn't answer in time, the request is abandoned, the statement
 may keep running on the server, and a standard connection is invalidated as described
 above.
 

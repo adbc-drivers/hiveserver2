@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using AdbcDrivers.HiveServer2.Hive2;
@@ -63,10 +64,13 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             Assert.Contains("session denied", ex.Message);
         }
 
-        [Fact]
-        public async Task OperationError_ReportsErrorStateOnGetOperationStatus()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OperationError_ReportsErrorStateOnGetOperationStatus(bool closeFails)
         {
             using var scenario = HiveMockServer.Create();
+            if (closeFails) scenario.Stub.OnCloseOperation = () => throw new InvalidOperationException("close failed");
             scenario.Stub.OnExecuteStatement = _ => MockResult.OperationError(
                 MockSchema.Of(("v", TTypeId.STRING_TYPE)),
                 message: "syntax error near 'BANANA'",
@@ -82,6 +86,10 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             Assert.Equal(AdbcStatusCode.InternalError, ex.Status);
             Assert.Equal("42000", ex.SqlState);
             Assert.Equal(1064, ex.NativeError);
+            // No reader was created to close the operation later.
+            Assert.Single(scenario.Stub.ExecutedOperations);
+            Assert.Equal(scenario.Stub.ExecutedOperations, scenario.Stub.ClosedOperations);
+            Assert.Empty(scenario.Stub.CancelledOperations);
         }
 
         [Fact]

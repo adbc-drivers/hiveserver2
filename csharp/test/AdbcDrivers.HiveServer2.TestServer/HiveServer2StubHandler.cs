@@ -93,6 +93,9 @@ namespace AdbcDrivers.HiveServer2.TestServer
         /// <summary>Runs while handling <c>CancelOperation</c>, e.g. to delay the response.</summary>
         public Func<Task> OnCancelOperation { get; set; } = () => Task.CompletedTask;
 
+        /// <summary>Runs while handling <c>CloseOperation</c>, e.g. to fail or delay the response.</summary>
+        public Func<Task> OnCloseOperation { get; set; } = () => Task.CompletedTask;
+
         /// <summary>Handles of every operation started by <c>ExecuteStatement</c>, in order.</summary>
         public ConcurrentQueue<Guid> ExecutedOperations { get; } = new();
 
@@ -246,11 +249,12 @@ namespace AdbcDrivers.HiveServer2.TestServer
             return Task.FromResult(new TFetchResultsResp(Ok()) { HasMoreRows = hasMore, Results = rowSet });
         }
 
-        public Task<TCloseOperationResp> CloseOperation(TCloseOperationReq req, CancellationToken cancellationToken = default)
+        public async Task<TCloseOperationResp> CloseOperation(TCloseOperationReq req, CancellationToken cancellationToken = default)
         {
             ClosedOperations.Enqueue(GuidOf(req.OperationHandle));
             _operations.TryRemove(GuidOf(req.OperationHandle), out _);
-            return Task.FromResult(new TCloseOperationResp(Ok()));
+            await OnCloseOperation().ConfigureAwait(false);
+            return new TCloseOperationResp(Ok());
         }
 
         public async Task<TCancelOperationResp> CancelOperation(TCancelOperationReq req, CancellationToken cancellationToken = default)

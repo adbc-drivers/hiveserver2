@@ -256,6 +256,7 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             await Assert.ThrowsAsync<TimeoutException>(() => execution);
             Assert.Single(stub.ExecutedOperations);
             Assert.Equal(stub.ExecutedOperations, stub.CancelledOperations);
+            Assert.Equal(stub.ExecutedOperations, stub.ClosedOperations);
 
             stub.OnGetOperationStatus = _ => null;
             await AssertQuerySucceeds(scenario.Connection);
@@ -298,6 +299,7 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
                 if (serverAnswers)
                 {
                     Assert.Equal(stub.ExecutedOperations, stub.CancelledOperations);
+                    Assert.Equal(stub.ExecutedOperations, stub.ClosedOperations);
                     stub.OnGetOperationStatus = _ => null;
                     await AssertQuerySucceeds(connection);
                 }
@@ -310,6 +312,97 @@ namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
             {
                 release.TrySetResult(true);
             }
+        }
+
+        [Fact]
+        public async Task CancelWhileAwaitingStandardOperationStatus_CancelsOnServerBeforeQueuedStatementRuns()
+        {
+            var polling = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stub = new HiveServer2StubHandler();
+            stub.OnGetOperationStatus = _ =>
+            {
+                if (polling.Task.IsCompleted) return null;
+                polling.SetResult(true);
+                if (!release.Task.Wait(TimeSpan.FromSeconds(15)))
+                {
+                    throw new TimeoutException("The test did not release the server response.");
+                }
+                return Reference.TOperationState.RUNNING_STATE;
+            };
+            int cancelledBeforeQueued = -1;
+            stub.OnExecuteStatement = request =>
+            {
+                if (request.Statement == "SELECT queued") cancelledBeforeQueued = stub.CancelledOperations.Count;
+                return MockResult.SingleBigint(42);
+            };
+            using var scenario = CreateScenario(standard: true, stub);
+            using var cancelled = scenario.NewStatement();
+            using var queued = scenario.NewStatement();
+            cancelled.SqlQuery = "SELECT cancelled";
+            queued.SqlQuery = "SELECT queued";
+            Task cancelledExecution = cancelled.ExecuteQueryAsync().AsTask();
+            Assert.Same(polling.Task, await Task.WhenAny(polling.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+            Task<QueryResult> queuedExecution = queued.ExecuteQueryAsync().AsTask();
+            cancelled.Cancel();
+            release.SetResult(true);
+
+            await Assert.ThrowsAsync<TimeoutException>(() => cancelledExecution);
+            using var stream = (await queuedExecution).Stream!;
+            Assert.Equal(1, cancelledBeforeQueued);
+            Assert.Single(stub.CancelledOperations);
+        }
+
+        // Time spent waiting for another statement's request must not use up the time allowed for
+        // cancelling, or the cancellation would never be sent.
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CancelWhileConnectionIsBusy_StillCancelsOnServer(bool standard)
+        {
+            var running = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var busy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stub = new HiveServer2StubHandler();
+            stub.OnGetOperationStatus = _ =>
+            {
+                if (release.Task.IsCompleted) return null;
+                running.TrySetResult(true);
+                return Reference.TOperationState.RUNNING_STATE;
+            };
+            stub.OnExecuteStatement = request =>
+            {
+                if (request.Statement == "SELECT busy")
+                {
+                    busy.SetResult(true);
+                    if (!release.Task.Wait(TimeSpan.FromSeconds(15)))
+                    {
+                        throw new TimeoutException("The test did not release the server response.");
+                    }
+                }
+                return MockResult.SingleBigint(42);
+            };
+            using var scenario = CreateScenario(standard, stub);
+            ShortenGracePeriod((HiveServer2Connection)scenario.Connection);
+            using var cancelled = scenario.NewStatement();
+            using var other = scenario.NewStatement();
+            cancelled.SqlQuery = "SELECT cancelled";
+            other.SqlQuery = "SELECT busy";
+            Task cancelledExecution = cancelled.ExecuteQueryAsync().AsTask();
+            Assert.Same(running.Task, await Task.WhenAny(running.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+            Task<QueryResult> otherExecution = other.ExecuteQueryAsync().AsTask();
+            Assert.Same(busy.Task, await Task.WhenAny(busy.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+
+            cancelled.Cancel();
+            // Much longer than the shortened grace period.
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            release.SetResult(true);
+
+            await Assert.ThrowsAsync<TimeoutException>(() => cancelledExecution);
+            using var stream = (await otherExecution).Stream!;
+            Assert.True(stub.ExecutedOperations.TryPeek(out Guid first));
+            Assert.Equal(new[] { first }, stub.CancelledOperations);
+            Assert.Equal(new[] { first }, stub.ClosedOperations);
         }
 
         [Theory]

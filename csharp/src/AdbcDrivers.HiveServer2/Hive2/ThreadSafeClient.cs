@@ -37,8 +37,6 @@ namespace AdbcDrivers.HiveServer2.Hive2
     /// </summary>
     internal class ThreadSafeClient : IDisposable, TCLIService.IAsync
     {
-        internal static readonly TimeSpan s_defaultCancellationGracePeriod = TimeSpan.FromSeconds(10);
-
         private readonly TCLIService.IAsync _client;
         private readonly TTransport? _transport;
         private readonly SemaphoreSlim _semaphore = new SemaphoreSlim(1, 1);
@@ -54,7 +52,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
         /// cancel the operation. Cancelling the operation once the response has arrived is limited to the
         /// same amount of time again, so that an unresponsive server can't block the caller indefinitely.
         /// </summary>
-        internal TimeSpan CancellationGracePeriod { get; set; } = s_defaultCancellationGracePeriod;
+        internal TimeSpan CancellationGracePeriod { get; set; } = TimeSpan.FromSeconds(10);
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ThreadSafeClient"/> class.
@@ -134,7 +132,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
                     // Restart the timer so that the cleanup gets its own time limit.
                     deferred!.CancelAfter(gracePeriod);
                     await abandonResult(result, operationToken).ConfigureAwait(false);
-                    cancellationToken.ThrowIfCancellationRequested();
+                    throw new OperationAbandonedException(cancellationToken);
                 }
                 return result;
             }
@@ -152,27 +150,72 @@ namespace AdbcDrivers.HiveServer2.Hive2
         private async Task AbandonStatementAsync(TExecuteStatementResp response, CancellationToken cancellationToken)
         {
             // Direct results can report that the server has already closed the operation.
-            if (response.OperationHandle == null ||
-                response.DirectResults?.CloseOperation?.Status?.StatusCode == TStatusCode.SUCCESS_STATUS)
+            if (response.OperationHandle != null &&
+                response.DirectResults?.CloseOperation?.Status?.StatusCode != TStatusCode.SUCCESS_STATUS)
             {
+                await CancelAndCloseAsync(response.OperationHandle, cancel: true, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Closes an operation that didn't produce a usable result, optionally cancelling it first. This is
+        /// best effort and doesn't throw, so that it can't replace the original error.
+        /// </summary>
+        /// <param name="operationHandle">The operation to clean up.</param>
+        /// <param name="cancel">Whether the operation may still be running and has to be cancelled.</param>
+        /// <param name="queueToken">
+        /// Limits how long to wait for other requests on the connection. Once this has the connection, it
+        /// takes at most <see cref="CancellationGracePeriod"/>. The limits are separate so that a busy
+        /// connection doesn't use up the time allowed for cancelling the operation.
+        /// </param>
+        internal async Task CleanUpOperationAsync(TOperationHandle operationHandle, bool cancel, CancellationToken queueToken)
+        {
+            try
+            {
+                await _semaphore.WaitAsync(queueToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+            {
+                Activity.Current?.AddException(ex);
                 return;
             }
 
-            await TryCleanupAsync("cancel_operation", async () =>
-                (await _client.CancelOperation(new TCancelOperationReq(response.OperationHandle), cancellationToken).ConfigureAwait(false)).Status).ConfigureAwait(false);
-            // Cancelling an operation doesn't release the server's resources for it.
-            await TryCleanupAsync("close_operation", async () =>
-                (await _client.CloseOperation(new TCloseOperationReq(response.OperationHandle), cancellationToken).ConfigureAwait(false)).Status).ConfigureAwait(false);
+            try
+            {
+                using CancellationTokenSource limit = new(CancellationGracePeriod);
+                // As in ExecuteOperationAsync, closing the socket interrupts reads that don't observe the token.
+                using CancellationTokenRegistration registration = _transport != null
+                    ? limit.Token.Register(Invalidate)
+                    : default;
+                await CancelAndCloseAsync(operationHandle, cancel, limit.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _semaphore.Release();
+            }
         }
 
-        private async Task TryCleanupAsync(string name, Func<Task<TStatus>> cleanup)
+        private async Task CancelAndCloseAsync(TOperationHandle operationHandle, bool cancel, CancellationToken cancellationToken)
+        {
+            if (cancel)
+            {
+                await TryCleanupAsync("cancel_operation", operationHandle, async () =>
+                    (await _client.CancelOperation(new TCancelOperationReq(operationHandle), cancellationToken).ConfigureAwait(false)).Status).ConfigureAwait(false);
+            }
+            // Neither cancelling an operation nor its failure releases the server's resources for it.
+            await TryCleanupAsync("close_operation", operationHandle, async () =>
+                (await _client.CloseOperation(new TCloseOperationReq(operationHandle), cancellationToken).ConfigureAwait(false)).Status).ConfigureAwait(false);
+        }
+
+        private async Task TryCleanupAsync(string name, TOperationHandle operationHandle, Func<Task<TStatus>> cleanup)
         {
             if (IsInvalidated) return;
 
             Activity? activity = Activity.Current;
             try
             {
-                activity?.AddEvent($"db.operation.{name}.starting");
+                activity?.AddEvent($"db.operation.{name}.starting",
+                    [new(SemanticConventions.Db.Operation.OperationId, new Guid(operationHandle.OperationId.Guid).ToString("N"))]);
                 TStatus status = await cleanup().ConfigureAwait(false);
                 activity?.AddEvent($"db.operation.{name}.completed",
                     [new(SemanticConventions.Db.Response.StatusCode, status.StatusCode.ToString())]);
@@ -289,8 +332,8 @@ namespace AdbcDrivers.HiveServer2.Hive2
         /// <summary>
         /// Gets the status of an operation. On a socket, if <paramref name="cancellationToken"/> is cancelled
         /// once the request has started, this waits up to <see cref="CancellationGracePeriod"/> for the
-        /// response before reporting the cancellation, so that the connection can still be used to cancel
-        /// the operation.
+        /// response, so that the connection can still be used to cancel and close the operation before
+        /// reporting the cancellation.
         /// </summary>
         /// <remarks>
         /// Hive holds the request open for up to <c>hive.server2.long.polling.timeout</c> (5 seconds by
@@ -302,8 +345,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
             return ExecuteOperationAsync(
                 (client, token) => client.GetOperationStatus(req, token),
                 cancellationToken,
-                // There is nothing to clean up here; the caller cancels the operation.
-                _transport != null ? (_, _) => Task.CompletedTask : null);
+                _transport != null ? (_, token) => CancelAndCloseAsync(req.OperationHandle, cancel: true, token) : null);
         }
 
         /// <inheritdoc/>
@@ -396,6 +438,18 @@ namespace AdbcDrivers.HiveServer2.Hive2
                 _semaphore.Dispose();
                 _disposed = true;
             }
+        }
+    }
+
+    /// <summary>
+    /// Reports a cancellation after <see cref="ThreadSafeClient"/> has already tried to cancel and close the
+    /// operation on the server, so that the caller doesn't have to.
+    /// </summary>
+    internal sealed class OperationAbandonedException : OperationCanceledException
+    {
+        internal OperationAbandonedException(CancellationToken cancellationToken)
+            : base("The operation was cancelled.", cancellationToken)
+        {
         }
     }
 }
