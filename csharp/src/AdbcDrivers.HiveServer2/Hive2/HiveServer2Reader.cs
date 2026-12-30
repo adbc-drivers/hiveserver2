@@ -460,8 +460,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
                 {
                     if (disposing)
                     {
-                        _ = CloseOperationAsync(_statement, _response)
-                            .ConfigureAwait(false).GetAwaiter().GetResult();
+                        ContextFree.Run(() => CloseOperationAsync(_statement, _response));
                     }
                 }
             }

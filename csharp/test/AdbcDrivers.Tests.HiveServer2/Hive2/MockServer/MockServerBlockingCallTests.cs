@@ -1,0 +1,211 @@
+/*
+ * Copyright (c) 2026 ADBC Drivers Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using AdbcDrivers.HiveServer2.TestServer;
+using AdbcDrivers.Tests.HiveServer2.MockServer;
+using Apache.Arrow.Adbc;
+using Apache.Arrow.Ipc;
+using Xunit;
+
+namespace AdbcDrivers.Tests.HiveServer2.Hive2.MockServer
+{
+    /// <summary>
+    /// Blocking calls must complete on a thread that work has to be posted back to, such as a UI
+    /// thread. While such a thread is blocked it can't run anything posted to it, so an await
+    /// anywhere below the call, including in Thrift, must not depend on it.
+    /// </summary>
+    /// <remarks>
+    /// The scenario is only disposed on success: after a deadlock the connection is still in use, so
+    /// disposing it would hang the test run instead of reporting the failure.
+    /// </remarks>
+    [Trait("Category", "MockServer")]
+    public class MockServerBlockingCallTests
+    {
+        private static readonly TimeSpan s_waitLimit = TimeSpan.FromSeconds(10);
+
+        public enum Call
+        {
+            Connect,
+            ExecuteQuery,
+            ExecuteUpdate,
+            GetObjects,
+            GetTableSchema,
+            GetTableTypes,
+            GetInfo,
+            DisposeReader,
+            DisposeConnection,
+        }
+
+        public static IEnumerable<object[]> Calls()
+        {
+            foreach (Call call in Enum.GetValues(typeof(Call)))
+            {
+                yield return new object[] { call, false };
+                yield return new object[] { call, true };
+            }
+        }
+
+        [Theory]
+        [MemberData(nameof(Calls))]
+        public async Task CompletesOnThreadWithSynchronizationContext(Call call, bool standard)
+        {
+            MockServerScenario scenario = Create(standard);
+            Action action = await PrepareAsync(scenario, call);
+
+            await RunOnBlockedContextAsync(context =>
+            {
+                action();
+                Assert.Same(context, SynchronizationContext.Current);
+            });
+            scenario.Dispose();
+        }
+
+        [Theory]
+        [MemberData(nameof(Calls))]
+        public async Task CompletesOnExclusiveTaskScheduler(Call call, bool standard)
+        {
+            MockServerScenario scenario = Create(standard);
+            Action action = await PrepareAsync(scenario, call);
+
+            var scheduler = new ConcurrentExclusiveSchedulerPair().ExclusiveScheduler;
+            Task task = Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.None, scheduler);
+            await CompletesAsync(task);
+            scenario.Dispose();
+        }
+
+        /// <summary>
+        /// A blocking call has to wait for a request that is already using the connection. That
+        /// request must be able to finish even if it was started by an async call on the same thread.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CompletesWhileAsyncCallFromSameThreadIsInFlight(bool standard)
+        {
+            MockServerScenario scenario = Create(standard);
+            using var received = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            scenario.Stub.OnExecuteStatement = _ =>
+            {
+                received.Set();
+                release.Wait(s_waitLimit);
+                return MockResult.SingleBigint(42);
+            };
+            AdbcStatement statement = scenario.Connection.CreateStatement();
+            statement.SqlQuery = "SELECT 42";
+
+            await RunOnBlockedContextAsync(context =>
+            {
+                _ = statement.ExecuteQueryAsync().AsTask();
+                Assert.Same(context, SynchronizationContext.Current);
+                Assert.True(received.Wait(s_waitLimit), "The server never received the request.");
+                using var timer = new Timer(_ => release.Set(), null, 200, Timeout.Infinite);
+                scenario.Connection.GetTableTypes().Dispose();
+            });
+            scenario.Dispose();
+        }
+
+        private static MockServerScenario Create(bool standard)
+        {
+            MockServerScenario scenario = standard ? HiveMockServer.CreateStandard() : HiveMockServer.Create();
+            scenario.Stub.OnGetCatalogs = _ => MockResult.Builder().String("TABLE_CAT", "main").Build();
+            scenario.Stub.OnGetTableTypes = _ => MockResult.Builder().String("TABLE_TYPE", "TABLE").Build();
+            scenario.Stub.OnGetColumns = _ => MockResult.Builder()
+                .String("TABLE_CAT", "main")
+                .String("TABLE_SCHEM", "public")
+                .String("TABLE_NAME", "events")
+                .String("COLUMN_NAME", "id")
+                .Int("DATA_TYPE", -5)
+                .String("TYPE_NAME", "BIGINT")
+                .Int("COLUMN_SIZE", 19)
+                .Tinyint("BUFFER_LENGTH", 8)
+                .Int("DECIMAL_DIGITS", 0)
+                .Int("NUM_PREC_RADIX", 10)
+                .Int("NULLABLE", 1)
+                .Build();
+            return scenario;
+        }
+
+        /// <summary>Does whatever the call needs beforehand, so that only the call itself runs on the test's thread.</summary>
+        private static async Task<Action> PrepareAsync(MockServerScenario scenario, Call call)
+        {
+            AdbcConnection connection = scenario.Connection;
+            AdbcStatement statement = connection.CreateStatement();
+            statement.SqlQuery = "SELECT 42";
+            switch (call)
+            {
+                case Call.Connect:
+                    return () => scenario.Database.Connect(null);
+                case Call.ExecuteQuery:
+                    return () => statement.ExecuteQuery();
+                case Call.ExecuteUpdate:
+                    return () => statement.ExecuteUpdate();
+                case Call.GetObjects:
+                    return () => connection.GetObjects(AdbcConnection.GetObjectsDepth.Catalogs, null, null, null, null, null);
+                case Call.GetTableSchema:
+                    return () => connection.GetTableSchema("main", "public", "events");
+                case Call.GetTableTypes:
+                    return () => connection.GetTableTypes();
+                case Call.GetInfo:
+                    return () => connection.GetInfo(new[] { AdbcInfoCode.VendorName });
+                case Call.DisposeReader:
+                    IArrowArrayStream stream = (await statement.ExecuteQueryAsync()).Stream!;
+                    return stream.Dispose;
+                case Call.DisposeConnection:
+                    return connection.Dispose;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(call));
+            }
+        }
+
+        private static async Task RunOnBlockedContextAsync(Action<SynchronizationContext> action)
+        {
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new Thread(() =>
+            {
+                var context = new BlockedContext();
+                SynchronizationContext.SetSynchronizationContext(context);
+                try
+                {
+                    action(context);
+                    completion.SetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    completion.SetException(ex);
+                }
+            })
+            { IsBackground = true };
+            thread.Start();
+            await CompletesAsync(completion.Task);
+        }
+
+        private static async Task CompletesAsync(Task task)
+        {
+            Assert.True(await Task.WhenAny(task, Task.Delay(s_waitLimit)) == task, "The call deadlocked.");
+            await task;
+        }
+
+        /// <summary>Stands in for a UI thread that is blocked: whatever is posted to it never runs.</summary>
+        private sealed class BlockedContext : SynchronizationContext
+        {
+            public override void Post(SendOrPostCallback d, object? state) { }
+        }
+    }
+}

@@ -42,7 +42,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
         // Connect blocks on ConnectAsync (the reverse of the AdbcDatabase default) so that
         // opening the transport and session runs asynchronously end-to-end for async callers.
         public override AdbcConnection Connect(IReadOnlyDictionary<string, string>? options) =>
-            ConnectAsync(options, CancellationToken.None).ConfigureAwait(false).GetAwaiter().GetResult();
+            ContextFree.Run(() => ConnectAsync(options, CancellationToken.None));
 
         public override async Task<AdbcConnection> ConnectAsync(IReadOnlyDictionary<string, string>? options, CancellationToken cancellationToken = default)
         {

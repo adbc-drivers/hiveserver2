@@ -99,7 +99,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
             TimeoutOrCallerTokenSource ts = SetTokenSource();
             try
             {
-                return ExecuteQueryAsyncInternal(ts.Token).ConfigureAwait(false).GetAwaiter().GetResult();
+                return ContextFree.Run(() => ExecuteQueryAsyncInternal(ts.Token));
             }
             catch (Exception ex) when (IsCancellation(ex, ts.Token))
             {
@@ -120,7 +120,7 @@ namespace AdbcDrivers.HiveServer2.Hive2
             TimeoutOrCallerTokenSource ts = SetTokenSource();
             try
             {
-                return ExecuteUpdateAsyncInternal(ts.Token).ConfigureAwait(false).GetAwaiter().GetResult();
+                return ContextFree.Run(() => ExecuteUpdateAsyncInternal(ts.Token));
             }
             catch (Exception ex) when (IsCancellation(ex, ts.Token))
             {
