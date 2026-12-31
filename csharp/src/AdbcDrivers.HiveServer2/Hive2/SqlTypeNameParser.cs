@@ -596,6 +596,9 @@ namespace AdbcDrivers.HiveServer2.Hive2
     internal class SqlSimpleTypeParser(string baseTypeName) : SqlTypeNameParser<SqlTypeNameParserResult>
     {
         private static readonly ConcurrentDictionary<string, SqlSimpleTypeParser> s_parserMap = new ConcurrentDictionary<string, SqlSimpleTypeParser>();
+        private readonly Regex _expression = new(
+            @"^\s*" + Regex.Escape(baseTypeName) + @"\s*$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         public static SqlSimpleTypeParser Default(string baseTypeName)
         {
@@ -604,8 +607,6 @@ namespace AdbcDrivers.HiveServer2.Hive2
 
         public override string BaseTypeName { get; } = baseTypeName;
 
-        protected override Regex Expression => new(
-            @"^\s*" + Regex.Escape(BaseTypeName) + @"\s*$",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        protected override Regex Expression => _expression;
     }
 }

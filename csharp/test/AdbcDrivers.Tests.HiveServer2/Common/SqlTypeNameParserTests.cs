@@ -22,6 +22,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Reflection;
 using AdbcDrivers.HiveServer2.Hive2;
 using Xunit;
 using Xunit.Abstractions;
@@ -72,6 +74,34 @@ namespace AdbcDrivers.Tests.HiveServer2.Common
             Assert.True(SqlTypeNameParser<SqlTypeNameParserResult>.TryParse(testTypeName, out SqlTypeNameParserResult? result));
             Assert.NotNull(result);
             Assert.Equal(expectedBaseTypeName, result.BaseTypeName);
+        }
+
+        [Fact]
+        public void SimpleTypeParser_ReusesCultureInvariantRegex()
+        {
+            CultureInfo original = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("en-US");
+                var parser = SqlSimpleTypeParser.Default("BIGINT");
+                var expression = typeof(SqlSimpleTypeParser).GetProperty("Expression", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                object? first = expression.GetValue(parser);
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
+                Assert.Same(first, expression.GetValue(parser));
+                Assert.True(parser.TryParse(" bigint ", out var result));
+                Assert.Equal("BIGINT", result!.BaseTypeName);
+                Assert.False(parser.TryParse("bıgınt", out _));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        [Fact]
+        public void IntervalParser_RejectsTrailingNewlineWithSpace()
+        {
+            Assert.False(SqlIntervalTypeParser.Default.TryParse("INTERVAL YEAR\n ", out _));
         }
 
         [Theory()]
